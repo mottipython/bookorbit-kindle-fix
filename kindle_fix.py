@@ -159,8 +159,7 @@ def drop_root():
     uid, gid = int(os.environ.get('PUID', '1000')), int(os.environ.get('PGID', '1000'))
     state_dir = os.path.dirname(STATE_FILE)
     os.makedirs(state_dir, exist_ok=True)
-    for path in [state_dir] + [os.path.join(state_dir, n) for n in os.listdir(state_dir)]:
-        os.chown(path, uid, gid)
+    os.chown(state_dir, uid, gid)  # files inside are created after the drop, so they are ours
     os.setgroups([])
     os.setgid(gid)
     os.setuid(uid)
