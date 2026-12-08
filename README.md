@@ -50,7 +50,9 @@ same book and file records. Standard library Python, no dependencies.
    It fixes those books, then keeps watching for new ones.
 
 The container runs as user 1000:1000. If your library belongs to another user, add
-`user: "UID:GID"` with that owner's ids.
+`user: "UID:GID"` with that owner's ids. Or start it as root with `user: "0:0"` and set `PUID` and
+`PGID`: it takes ownership of `/state`, then drops to those ids before touching any book. The
+Unraid template does this, with 99:100.
 
 ## Settings
 
@@ -63,6 +65,7 @@ The container runs as user 1000:1000. If your library belongs to another user, a
 | `INTERVAL` | `300` | Seconds between sweeps. |
 | `DEFAULT_LANGUAGE` | `en` | Code used when a book's language can't be worked out. |
 | `BOOKS_DIR` | `/books` | Only files under this folder are ever touched. |
+| `PUID`, `PGID` | `1000` | Ids to run as when the container is started as root. |
 
 ## Limits
 

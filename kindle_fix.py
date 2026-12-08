@@ -152,8 +152,23 @@ def read_key():
     return key
 
 
+def drop_root():
+    """When started as root (the Unraid way), own the state folder, then run as PUID:PGID."""
+    if os.getuid() != 0:
+        return
+    uid, gid = int(os.environ.get('PUID', '1000')), int(os.environ.get('PGID', '1000'))
+    state_dir = os.path.dirname(STATE_FILE)
+    os.makedirs(state_dir, exist_ok=True)
+    for path in [state_dir] + [os.path.join(state_dir, n) for n in os.listdir(state_dir)]:
+        os.chown(path, uid, gid)
+    os.setgroups([])
+    os.setgid(gid)
+    os.setuid(uid)
+
+
 def main():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    drop_root()
     api = BookOrbit(URL, read_key())
     state = load_state()
     log.info('watching %s every %ss%s', URL, int(INTERVAL),
