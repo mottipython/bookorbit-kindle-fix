@@ -1,0 +1,8 @@
+line-length = 140
+
+[lint]
+select = ["E", "F", "W", "B", "BLE", "UP"]
+
+[lint.per-file-ignores]
+# The regex callbacks run inside the loop iteration that defines them.
+"epub_fix.py" = ["B023"]

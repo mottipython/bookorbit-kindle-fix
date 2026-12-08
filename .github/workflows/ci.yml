@@ -1,0 +1,59 @@
+name: CI
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '0 6 * * 1'
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.15'
+      - name: Tests and fuzz tests
+        run: python -I -m unittest discover -s tests -v
+      - name: Lint
+        run: pipx run ruff check .
+      - name: Security lint
+        run: pipx run bandit -q -s B310 epub_fix.py kindle_fix.py
+  secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t bookorbit-kindle-fix .
+      - name: Scan image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+        with:
+          image-ref: bookorbit-kindle-fix
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+  snyk:
+    runs-on: ubuntu-latest
+    # Fork pull requests cannot read the token; they are covered by the other jobs.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: snyk/actions/setup@master
+      - name: snyk code test
+        if: env.SNYK_TOKEN != ''
+        run: snyk code test --severity-threshold=low
+      - name: Token missing
+        if: env.SNYK_TOKEN == ''
+        run: echo "::warning::SNYK_TOKEN repository secret is not set, so Snyk did not run."
