@@ -1,6 +1,6 @@
 # The converter: kindle-sender's built-in MOBI/AZW3 to EPUB code, built on its own (no calibre).
 FROM rust:1-slim AS converter
-ARG KINDLE_SENDER_TAG=v1.2.0
+ARG KINDLE_SENDER_TAG=v1.2.1
 ARG CARGO_BUILD_JOBS=7
 RUN apt-get update && apt-get install -y --no-install-recommends git pkg-config libdbus-1-dev libssl-dev libfontconfig1-dev \
  && git clone --depth 1 --branch "$KINDLE_SENDER_TAG" https://github.com/mottipython/kindle-sender.git /src
