@@ -16,6 +16,11 @@ The fixes are a Python port of [innocenat/kindle-epub-fix](https://github.com/in
 - **Missing images.** `<img>` tags pointing at files that aren't in the book are removed,
   because they stop the Kindle rendering the whole chapter.
 
+Books that only come as MOBI or AZW3 get an EPUB made next to them by
+[kindle-sender](https://github.com/mottipython/kindle-sender)'s built-in converter (no calibre),
+already fixed. The original file stays, and BookOrbit adds the EPUB to the same book when it next
+scans the folder.
+
 Files are fixed in place and only replaced once the repaired copy checks out. BookOrbit keeps the
 same book and file records. Standard library Python, no dependencies.
 
@@ -65,6 +70,7 @@ Unraid template does this, with 99:100.
 | `INTERVAL` | `300` | Seconds between sweeps. |
 | `DEFAULT_LANGUAGE` | `en` | Code used when a book's language can't be worked out. |
 | `BOOKS_DIR` | `/books` | Only files under this folder are ever touched. |
+| `CONVERT_FORMATS` | `mobi,azw3,azw` | Formats turned into EPUB when a book has no EPUB. Empty to turn conversion off. |
 | `PUID`, `PGID` | `1000` | Ids to run as when the container is started as root. |
 
 ## Limits
@@ -75,6 +81,8 @@ Unraid template does this, with 99:100.
 - If BookOrbit writes metadata back into a file and puts back an invalid language, the next sweep
   fixes it again.
 - Read-only libraries are skipped.
+- DRM-protected MOBI/AZW3 files can't be converted. The failure is logged once and the file is
+  tried again only if it changes.
 
 ## Development
 

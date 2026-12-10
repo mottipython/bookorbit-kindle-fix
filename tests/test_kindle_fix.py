@@ -33,6 +33,23 @@ def build(path, lang='English'):
         zf.writestr('OEBPS/ch1.xhtml', CHAPTER)
 
 
+def fmt(path):
+    return os.path.splitext(path)[1].lstrip('.')
+
+
+# Stands in for ebook-convert: writes a valid EPUB, or fails when the source says so.
+CONVERTER = f"""#!{sys.executable}
+import sys, zipfile
+src, dest = sys.argv[1], sys.argv[2]
+if open(src).read() == 'broken':
+    sys.exit('cannot read ' + src)
+with zipfile.ZipFile(dest, 'w') as zf:
+    zf.writestr('mimetype', 'application/epub+zip', zipfile.ZIP_STORED)
+    zf.writestr('META-INF/container.xml', {CONTAINER!r})
+    zf.writestr('OEBPS/content.opf', {OPF.format(lang='English')!r})
+"""
+
+
 class FakeBookOrbit(BaseHTTPRequestHandler):
     files = {}  # file id -> absolute path; book id is the file id
 
@@ -58,8 +75,13 @@ class FakeBookOrbit(BaseHTTPRequestHandler):
             return
         if self.path == '/api/v1/libraries':
             return self.send([{'id': 1}, {'id': 2, 'readOnly': True}])
-        file_id = int(self.path.rsplit('/', 1)[1])
-        self.send({'id': file_id, 'files': [{'id': file_id, 'format': 'epub', 'absolutePath': self.files[file_id]}]})
+        book_id = int(self.path.rsplit('/', 1)[1])
+        self.send({'id': book_id, 'files': [{'id': i, 'format': fmt(p), 'absolutePath': p}
+                                            for i, p in self.book(book_id)]})
+
+    def book(self, book_id):
+        """Files of one book: ids under 100 are books, and id + 100 is a second file of book id."""
+        return [(i, self.files[i]) for i in (book_id, book_id + 100) if i in self.files]
 
     def do_POST(self):
         if not self.authorised():
@@ -68,9 +90,9 @@ class FakeBookOrbit(BaseHTTPRequestHandler):
         page, size = body['pagination']['page'], body['pagination']['size']
         if self.path == '/api/v1/libraries/2/books':
             raise AssertionError('read-only library must be skipped')
-        ids = sorted(self.files)
-        items = [{'id': i, 'files': [{'id': i, 'format': 'epub', 'sizeBytes': os.path.getsize(self.files[i])},
-                                     {'id': 1000 + i, 'format': 'jpg'}]} for i in ids[page * size:(page + 1) * size]]
+        ids = sorted(i for i in self.files if i < 100)
+        items = [{'id': b, 'files': [{'id': i, 'format': fmt(p), 'sizeBytes': os.path.getsize(p)} for i, p in self.book(b)]
+                  + [{'id': 1000 + b, 'format': 'jpg'}]} for b in ids[page * size:(page + 1) * size]]
         self.send({'items': items, 'total': len(ids)})
 
 
@@ -96,6 +118,17 @@ class ServiceTest(unittest.TestCase):
             os.chmod(path, 0o644)
             FakeBookOrbit.files[i] = path
         self.api = kindle_fix.BookOrbit(self.url, KEY)
+        kindle_fix.CONVERTER = os.path.join(tempfile.mkdtemp(), 'ebook-convert')
+        with open(kindle_fix.CONVERTER, 'w') as f:
+            f.write(CONVERTER)
+        os.chmod(kindle_fix.CONVERTER, 0o755)
+
+    def add_mobi(self, book_id, text='mobi'):
+        path = os.path.join(self.root, f'book{book_id}.mobi')
+        with open(path, 'w') as f:
+            f.write(text)
+        FakeBookOrbit.files[book_id] = path
+        return path
 
     def opf(self, i):
         with zipfile.ZipFile(FakeBookOrbit.files[i]) as zf:
@@ -140,6 +173,34 @@ class ServiceTest(unittest.TestCase):
         with self.assertRaises(kindle_fix.urllib.error.HTTPError) as ctx:
             kindle_fix.run_pass(kindle_fix.BookOrbit(self.url, 'wrong'), {})
         self.assertEqual(ctx.exception.code, 401)
+
+    def test_converts_a_mobi_only_book_and_keeps_the_mobi(self):
+        mobi = self.add_mobi(4)
+        state = {}
+        kindle_fix.run_pass(self.api, state, dry_run=True)
+        self.assertFalse(os.path.exists(mobi[:-4] + 'epub'), 'dry run writes nothing')
+        kindle_fix.run_pass(self.api, state)
+        epub = mobi[:-4] + 'epub'
+        self.assertTrue(os.path.exists(mobi))
+        with zipfile.ZipFile(epub) as zf:
+            self.assertIn('<dc:language>en</dc:language>', zf.read('OEBPS/content.opf').decode())
+        self.assertEqual([f for f in os.listdir(self.root) if f.startswith('.')], [], 'no temporary file left')
+        os.remove(epub)
+        kindle_fix.run_pass(self.api, state)
+        self.assertFalse(os.path.exists(epub), 'a converted file is not converted again')
+
+    def test_book_with_an_epub_is_not_converted(self):
+        mobi = self.add_mobi(101)
+        kindle_fix.run_pass(self.api, {})
+        self.assertFalse(os.path.exists(mobi[:-4] + 'epub'))
+
+    def test_failed_conversion_is_not_retried(self):
+        self.add_mobi(4, 'broken')
+        state = {}
+        with self.assertLogs('kindle-fix', 'WARNING'):
+            kindle_fix.run_pass(self.api, state)
+        self.assertEqual(state['4'], 6)
+        self.assertEqual([f for f in os.listdir(self.root) if 'book4' in f or f.startswith('.')], ['book4.mobi'])
 
 
 class FuzzTest(unittest.TestCase):

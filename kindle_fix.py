@@ -1,14 +1,19 @@
 """Keep every EPUB in BookOrbit ready for Send to Kindle.
 
-Every INTERVAL seconds, asks BookOrbit's API for the EPUB files in each
-writable library and runs the Kindle fixes on any file it has not seen at its
-current size. Files are fixed in place, so BookOrbit keeps the same book and
-file records and its library watcher picks up the change.
+Every INTERVAL seconds, asks BookOrbit's API for the files in each writable
+library and runs the Kindle fixes on any EPUB it has not seen at its current
+size. Files are fixed in place, so BookOrbit keeps the same book and file
+records and its library watcher picks up the change.
+
+A book that only has a MOBI or AZW3 (CONVERT_FORMATS) gets an EPUB made next
+to it by kindle-sender's ebook-native-convert. The original is kept, and BookOrbit adds
+the EPUB to the same book when it scans the folder.
 """
 
 import json
 import logging
 import os
+import subprocess  # nosec B404
 import time
 import urllib.error
 import urllib.request
@@ -24,6 +29,9 @@ STATE_FILE = os.environ.get('STATE_FILE', '/state/state.json')
 INTERVAL = float(os.environ.get('INTERVAL', '300'))
 LANGUAGE = os.environ.get('DEFAULT_LANGUAGE', 'en')
 DRY_RUN = os.environ.get('DRY_RUN', 'true').strip().lower() not in ('false', '0', 'no', 'off')
+CONVERT_FORMATS = {f.strip().lower() for f in os.environ.get('CONVERT_FORMATS', 'mobi,azw3,azw').split(',') if f.strip()}
+CONVERTER = os.environ.get('CONVERTER', 'ebook-native-convert')
+CONVERT_TIMEOUT = 900
 PAGE_SIZE = 200
 HEARTBEAT = os.path.join(os.path.dirname(STATE_FILE), 'heartbeat')  # touched after each good pass
 
@@ -41,8 +49,8 @@ class BookOrbit:
         with urllib.request.urlopen(req, timeout=60) as resp:
             return json.load(resp)
 
-    def epub_files(self):
-        """Yield (book id, file id, size) for every EPUB in every writable library."""
+    def library_files(self):
+        """Yield (book id, file id, format, size) for every file in every writable library."""
         for library in self.call('GET', '/libraries'):
             if library.get('readOnly'):
                 continue
@@ -52,15 +60,18 @@ class BookOrbit:
                                 {'pagination': {'page': page, 'size': PAGE_SIZE}})
                 for book in res['items']:
                     for f in book.get('files', []):
-                        if f.get('format') == 'epub':
-                            yield int(book['id']), str(f['id']), f.get('sizeBytes')
+                        yield int(book['id']), str(f['id']), str(f.get('format') or '').lower(), f.get('sizeBytes')
                 page += 1
                 if not res['items'] or page * PAGE_SIZE >= res['total']:
                     break
 
-    def epub_paths(self, book_id):
+    def epub_files(self):
+        """Yield (book id, file id, size) for every EPUB in every writable library."""
+        return ((b, f, size) for b, f, fmt, size in self.library_files() if fmt == 'epub')
+
+    def file_paths(self, book_id):
         book = self.call('GET', f'/books/{int(book_id)}')
-        return {str(f['id']): f.get('absolutePath') for f in book.get('files', []) if f.get('format') == 'epub'}
+        return {str(f['id']): f.get('absolutePath') for f in book.get('files', [])}
 
 
 def inside_books(path):
@@ -80,25 +91,64 @@ def fix_file(path, dry_run):
     return bool(changes)
 
 
+def convert_file(path, dry_run):
+    """Make an EPUB next to a MOBI/AZW3. Returns the new path, or None when nothing was made."""
+    stem = os.path.splitext(path)[0]
+    dest = stem + '.epub'
+    if os.path.exists(dest):
+        return None  # made on an earlier pass; BookOrbit has not picked it up yet
+    if dry_run:
+        log.info('would convert %s to EPUB', path)
+        return dest
+    folder, name = os.path.split(stem)
+    tmp = os.path.join(folder, f'.{name}.converting.epub')  # hidden, so BookOrbit ignores it until done
+    try:
+        subprocess.run([CONVERTER, path, tmp], check=True, timeout=CONVERT_TIMEOUT,  # nosec B603
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        fix_epub(tmp, default_lang=LANGUAGE)
+        os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+        os.replace(tmp, dest)
+    except Exception as e:  # noqa: BLE001 - one bad file must not stop the sweep
+        err = getattr(e, 'stderr', None)
+        log.warning('could not convert %s: %s', path, err.decode(errors='replace').strip()[-300:] if err else e)
+        return None
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    log.info('converted %s to EPUB', path)
+    return dest
+
+
 def run_pass(api, state, dry_run=False):
     """One sweep of the library; returns True when the state changed.
 
     The state maps file id to the size last checked. A file that needed fixing in a dry run
     is stored as "pending:<size>", so it is reported once and fixed once DRY_RUN is off.
+    MOBI/AZW3 files are tracked the same way, so a failed conversion is retried only when
+    the file changes.
     """
-    seen, todo = {}, {}
-    for book_id, file_id, size in api.epub_files():
+    seen, todo, formats = {}, {}, {}
+    for book_id, file_id, fmt, size in api.library_files():
+        formats.setdefault(book_id, {})[file_id] = fmt
+        if fmt != 'epub' and fmt not in CONVERT_FORMATS:
+            continue
         seen[file_id] = size
         if state.get(file_id) != size and not (dry_run and state.get(file_id) == f'pending:{size}'):
             todo.setdefault(book_id, []).append(file_id)
 
     for book_id, file_ids in todo.items():
-        paths = api.epub_paths(book_id)
+        paths = api.file_paths(book_id)
+        has_epub = 'epub' in formats[book_id].values()
         for file_id in file_ids:
             path = inside_books(paths.get(file_id) or '')
             if not path:
                 log.warning('file %s of book %s is not under %s; skipped', file_id, book_id, BOOKS_DIR)
                 state[file_id] = seen[file_id]
+                continue
+            if formats[book_id][file_id] != 'epub':
+                made = None if has_epub else convert_file(path, dry_run)
+                has_epub = has_epub or bool(made)
+                state[file_id] = f'pending:{seen[file_id]}' if made and dry_run else seen[file_id]
                 continue
             try:
                 fixed = fix_file(path, dry_run)
