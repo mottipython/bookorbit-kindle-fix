@@ -15,12 +15,15 @@ Four fixes, all applied in-memory then repacked atomically:
 
 from __future__ import annotations
 
+import codecs
+import html
 import os
 import posixpath
 import re
 import shutil
 import tempfile
 import zipfile
+from urllib.parse import unquote
 
 XHTML_EXT = (".xhtml", ".html", ".htm", ".xht")
 
@@ -53,13 +56,45 @@ def _read_all(path):
         return names, {n: zf.read(n) for n in names}
 
 
+def _declared(data):
+    """The encoding an XML declaration names, as Python knows it, or None."""
+    m = re.match(rb"""\s*<\?xml[^>]*?\bencoding\s*=\s*["']([\w.:-]+)["']""", data, re.IGNORECASE)
+    try:
+        return codecs.lookup(m.group(1).decode("ascii")).name if m else None
+    except LookupError:
+        return None
+
+
 def _decode(data):
-    for enc in ("utf-8", "utf-8-sig", "cp1252", "latin-1"):
+    """The text without its byte order mark, and the encoding it was in."""
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encodings = ("utf-16",)
+    else:
+        encodings = ("utf-8-sig", _declared(data), "cp1252")
+    for enc in filter(None, encodings):
         try:
             return data.decode(enc), enc
         except UnicodeDecodeError:
             continue
-    return data.decode("latin-1", "replace"), "latin-1"
+    return data.decode("latin-1"), "latin-1"
+
+
+def _encode(text):
+    """UTF-8 bytes, with the XML declaration, if there is one, saying so."""
+    decl = _XML_DECL.match(text)
+    if decl:
+        fixed = _XML_DECL_ENCODING.sub('encoding="utf-8"', decl.group(0))
+        text = fixed + text[decl.end():]
+    return text.encode("utf-8")
+
+
+def _in_archive(src, base, present):
+    """Whether a link points at a file in the archive, as written or with its escapes undone."""
+    plain = html.unescape(src)
+    for link in (src, plain, unquote(plain), unquote(plain.split("?")[0])):
+        if posixpath.normpath(posixpath.join(base, link.split("#")[0])).lstrip("/") in present:
+            return True
+    return False
 
 
 def _opf_path(files):
@@ -103,7 +138,7 @@ def _fix_language(files, changes, default_lang="en"):
         if current.lower() in _BAD_LANGS or not _LANG_CODE.match(current):
             new = f"<{m.group(1)}{m.group(2)}>{default_lang}</{m.group(1)}>"
             text = text[: m.start()] + new + text[m.end():]
-            files[opf] = text.encode("utf-8")
+            files[opf] = _encode(text)
             changes.append(f"language: {current!r} -> {default_lang!r}")
         return
     # No language element at all — insert one right after <metadata>.
@@ -114,7 +149,7 @@ def _fix_language(files, changes, default_lang="en"):
             + f"\n    <dc:language>{default_lang}</dc:language>"
             + text[meta.end():]
         )
-        files[opf] = text.encode("utf-8")
+        files[opf] = _encode(text)
         changes.append(f"language: missing -> {default_lang!r}")
 
 
@@ -151,7 +186,7 @@ def _fix_body_id_links(files, changes):
 
         new_text = _HREF.sub(repl, text)
         if hits:
-            files[name] = new_text.encode("utf-8")
+            files[name] = _encode(new_text)
             changes.append(f"body-id: stripped {len(hits)} link fragment(s) in {name}")
 
 
@@ -170,16 +205,14 @@ def _fix_stray_images(files, changes):
             src = src_match.group(1).strip() if src_match else ""
             if src.startswith(("http:", "https:", "data:")):
                 return tag
-            if src:
-                resolved = posixpath.normpath(posixpath.join(base, src.split("#")[0]))
-                if resolved in present:
-                    return tag
+            if src and _in_archive(src, base, present):
+                return tag
             removed.append(src)
             return ""
 
         new_text = _IMG_TAG.sub(repl, text)
         if removed:
-            files[name] = new_text.encode("utf-8")
+            files[name] = _encode(new_text)
             changes.append(f"stray-img: removed {len(removed)} broken <img> in {name}")
 
 
