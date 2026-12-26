@@ -22,6 +22,7 @@ import posixpath
 import re
 import shutil
 import tempfile
+import unicodedata
 import zipfile
 from urllib.parse import unquote
 
@@ -32,8 +33,11 @@ _XML_DECL = re.compile(r"^\s*<\?xml[^>]*\?>", re.IGNORECASE)
 _XML_DECL_ENCODING = re.compile(r'encoding\s*=\s*["\'][^"\']*["\']', re.IGNORECASE)
 _BODY_ID = re.compile(r"<body\b[^>]*\bid\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
 _HREF = re.compile(r"""(href\s*=\s*)(["'])([^"']+)(\2)""", re.IGNORECASE)
-_IMG_TAG = re.compile(r"<img\b[^>]*?/?>", re.IGNORECASE | re.DOTALL)
-_IMG_SRC = re.compile(r"""\bsrc\s*=\s*["']([^"']*)["']""", re.IGNORECASE)
+# Quoted values may hold ">" and the other kind of quote.
+_IMG_TAG = re.compile(r"""<img\b(?:[^>"']|"[^"]*"|'[^']*')*>""", re.IGNORECASE)
+_ATTRIBUTE = re.compile(r"""([^\s"'<>/=]+)\s*=\s*("[^"]*"|'[^']*')""")
+_SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:", re.IGNORECASE)
+_META_CHARSET = re.compile(rb"""<meta\b[^>]*?\bcharset\s*=\s*["']?\s*([\w.:-]+)""", re.IGNORECASE)
 _DC_LANGUAGE = re.compile(
     r"<(dc:language|language)\b([^>]*)>(.*?)</\1>", re.IGNORECASE | re.DOTALL
 )
@@ -57,24 +61,55 @@ def _read_all(path):
 
 
 def _declared(data):
-    """The encoding an XML declaration names, as Python knows it, or None."""
+    """The encoding an XML declaration or a meta tag names, as Python knows it, or None."""
     m = re.match(rb"""\s*<\?xml[^>]*?\bencoding\s*=\s*["']([\w.:-]+)["']""", data, re.IGNORECASE)
+    m = m or _META_CHARSET.search(data)
     try:
-        return codecs.lookup(m.group(1).decode("ascii")).name if m else None
-    except LookupError:
+        name = codecs.lookup(m.group(1).decode("ascii")).name if m else None
+    except (LookupError, UnicodeDecodeError):
         return None
+    # A label that could be read as ASCII isn't in UTF-16.
+    return None if name and name.startswith(("utf-16", "utf-32")) else name
+
+
+def _mostly_utf8(data):
+    """UTF-8 text with a few stray bytes, those read as cp1252, or None if it isn't mostly UTF-8."""
+    stray = []
+
+    def one_byte(e):
+        stray.append(e.start)
+        return e.object[e.start : e.start + 1].decode("cp1252", "replace"), e.start + 1
+
+    codecs.register_error("epub-stray-byte", one_byte)
+    text = data.decode("utf-8-sig", "epub-stray-byte")
+    whole = sum(ch > "\x7f" for ch in text) - len(stray)
+    return text if whole > len(stray) else None
 
 
 def _decode(data):
     """The text without its byte order mark, and the encoding it was in."""
     if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
         encodings = ("utf-16",)
+    elif data.startswith(b"<\0"):
+        encodings = ("utf-16-le",)
+    elif data.startswith(b"\0<"):
+        encodings = ("utf-16-be",)
     else:
-        encodings = ("utf-8-sig", _declared(data), "cp1252")
-    for enc in filter(None, encodings):
+        encodings = ("utf-8-sig",)
+    for enc in encodings:
         try:
             return data.decode(enc), enc
         except UnicodeDecodeError:
+            pass
+    declared = _declared(data)
+    if declared in (None, "utf-8"):
+        text = _mostly_utf8(data)
+        if text is not None:
+            return text, "utf-8"
+    for enc in filter(None, (declared, "cp1252")):
+        try:
+            return data.decode(enc), enc
+        except (UnicodeDecodeError, LookupError):
             continue
     return data.decode("latin-1"), "latin-1"
 
@@ -88,12 +123,19 @@ def _encode(text):
     return text.encode("utf-8")
 
 
+def _same_file(name):
+    """A name as a reader that forgives case, slashes and accent forms would compare it."""
+    return unicodedata.normalize("NFC", name.replace("\\", "/")).casefold()
+
+
 def _in_archive(src, base, present):
     """Whether a link points at a file in the archive, as written or with its escapes undone."""
     plain = html.unescape(src)
     for link in (src, plain, unquote(plain), unquote(plain.split("?")[0])):
-        if posixpath.normpath(posixpath.join(base, link.split("#")[0])).lstrip("/") in present:
-            return True
+        for path in (link, link.split("#")[0]):
+            path = posixpath.join(base, path.replace("\\", "/"))
+            if _same_file(posixpath.normpath(path).lstrip("/")) in present:
+                return True
     return False
 
 
@@ -191,7 +233,7 @@ def _fix_body_id_links(files, changes):
 
 
 def _fix_stray_images(files, changes):
-    present = set(files)
+    present = {_same_file(name) for name in files}
     for name in list(files):
         if not name.lower().endswith(XHTML_EXT):
             continue
@@ -201,11 +243,11 @@ def _fix_stray_images(files, changes):
 
         def repl(match):
             tag = match.group(0)
-            src_match = _IMG_SRC.search(tag)
-            src = src_match.group(1).strip() if src_match else ""
-            if src.startswith(("http:", "https:", "data:")):
-                return tag
-            if src and _in_archive(src, base, present):
+            sources = [v[1:-1].strip() for k, v in _ATTRIBUTE.findall(tag) if k.lower() == "src"]
+            if not sources and re.search(r"\ssrc\s*=", tag, re.IGNORECASE):
+                return tag  # unquoted: not worth a guess
+            src = sources[0] if sources else ""
+            if _SCHEME.match(src) or (src and _in_archive(src, base, present)):
                 return tag
             removed.append(src)
             return ""
