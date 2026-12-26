@@ -34,7 +34,7 @@ _XML_DECL_ENCODING = re.compile(r'encoding\s*=\s*["\'][^"\']*["\']', re.IGNORECA
 _BODY_ID = re.compile(r"<body\b[^>]*\bid\s*=\s*[\"']([^\"']+)[\"']", re.IGNORECASE)
 _HREF = re.compile(r"""(href\s*=\s*)(["'])([^"']+)(\2)""", re.IGNORECASE)
 # Quoted values may hold ">" and the other kind of quote.
-_IMG_TAG = re.compile(r"""<img\b(?:[^>"']|"[^"]*"|'[^']*')*>""", re.IGNORECASE)
+_IMG_TAG = re.compile(r"""<!--.*?-->|<img\b(?:[^>"']|"[^"]*"|'[^']*')*>""", re.IGNORECASE | re.DOTALL)
 _ATTRIBUTE = re.compile(r"""([^\s"'<>/=]+)\s*=\s*("[^"]*"|'[^']*')""")
 _SCHEME = re.compile(r"[a-z][a-z0-9+.-]*:", re.IGNORECASE)
 _META_CHARSET = re.compile(rb"""<meta\b[^>]*?\bcharset\s*=\s*["']?\s*([\w.:-]+)""", re.IGNORECASE)
@@ -163,10 +163,13 @@ def _fix_encoding(files, changes):
         if decl is None:
             files[name] = ('<?xml version="1.0" encoding="utf-8"?>\n' + text).encode("utf-8")
             changes.append(f"encoding: added XML declaration to {name}")
-        elif not _XML_DECL_ENCODING.search(decl.group(0)):
+        elif not (named := _XML_DECL_ENCODING.search(decl.group(0))):
             fixed = decl.group(0).rstrip()[:-2].rstrip() + ' encoding="utf-8"?>'
             files[name] = (fixed + text[decl.end():]).encode("utf-8")
             changes.append(f"encoding: added utf-8 to declaration in {name}")
+        elif "utf-8" not in named.group(0).lower():
+            files[name] = _encode(text)
+            changes.append(f"encoding: converted {name} to utf-8")
 
 
 def _fix_language(files, changes, default_lang="en"):
@@ -220,7 +223,8 @@ def _fix_body_id_links(files, changes):
             if "#" not in href or href.startswith(("http:", "https:", "mailto:")):
                 return match.group(0)
             target, _, frag = href.partition("#")
-            resolved = posixpath.normpath(posixpath.join(base, target)) if target else name
+            plain = unquote(html.unescape(target))
+            resolved = posixpath.normpath(posixpath.join(base, plain)) if target else name
             if body_ids.get(resolved) != frag:
                 return match.group(0)
             hits.append(href)
@@ -243,6 +247,8 @@ def _fix_stray_images(files, changes):
 
         def repl(match):
             tag = match.group(0)
+            if tag.startswith("<!--"):
+                return tag
             sources = [v[1:-1].strip() for k, v in _ATTRIBUTE.findall(tag) if k.lower() == "src"]
             if not sources and re.search(r"\ssrc\s*=", tag, re.IGNORECASE):
                 return tag  # unquoted: not worth a guess

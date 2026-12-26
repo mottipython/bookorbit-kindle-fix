@@ -59,6 +59,19 @@ class DamageTests(unittest.TestCase):
                 epub_fix._fix_encoding(files, [])
                 self.assertIn(HELLO, epub_fix._decode(files["p.html"])[0])
 
+    def test_utf8_page_loses_its_wrong_declaration(self):
+        files = {"p.html": f'<?xml version="1.0" encoding="iso-8859-1"?><p>{HELLO}</p>'.encode()}
+        epub_fix._fix_encoding(files, [])
+        self.assertEqual(files["p.html"].decode(), f'<?xml version="1.0" encoding="utf-8"?><p>{HELLO}</p>')
+
+    def test_comments_stay(self):
+        self.assertEqual(images('<!-- <img src="gone.png"/> -->'), PAGE.format('<!-- <img src="gone.png"/> -->'))
+
+    def test_escaped_link_to_a_body_id(self):
+        files = {"a b.html": b'<body id="top"></body>', "toc.html": b'<a href="a%20b.html#top">x</a>'}
+        epub_fix._fix_body_id_links(files, [])
+        self.assertEqual(files["toc.html"], b'<a href="a%20b.html">x</a>')
+
     def test_one_bad_byte_costs_one_character(self):
         text, _ = epub_fix._decode(f"<p>{HELLO} ".encode() + b"\x93ok\x94</p>")
         self.assertEqual(text, f"<p>{HELLO} “ok”</p>")
