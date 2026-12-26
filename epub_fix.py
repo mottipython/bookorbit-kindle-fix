@@ -50,6 +50,9 @@ class EpubFixError(Exception):
     pass
 
 
+MAX_UNPACKED_BYTES = 1024**3
+
+
 def _read_all(path):
     """Return (ordered names, {name: bytes}) for every entry in the epub."""
     with zipfile.ZipFile(path, "r") as zf:
@@ -57,7 +60,14 @@ def _read_all(path):
         if bad is not None:
             raise EpubFixError(f"corrupt entry in archive: {bad}")
         names = zf.namelist()
-        return names, {n: zf.read(n) for n in names}
+        files, left = {}, MAX_UNPACKED_BYTES
+        for n in names:
+            with zf.open(n) as entry:
+                files[n] = entry.read(left + 1)
+            left -= len(files[n])
+            if left < 0:
+                raise EpubFixError("the book unpacks to more than 1 GiB")
+        return names, files
 
 
 def _declared(data):

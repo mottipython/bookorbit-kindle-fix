@@ -1,8 +1,11 @@
 """Pages the fixer must leave as they read: images it can't be sure about, and odd encodings."""
+import io
 import os
 import sys
 import unicodedata
 import unittest
+import zipfile
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -63,6 +66,16 @@ class DamageTests(unittest.TestCase):
         files = {"p.html": f'<?xml version="1.0" encoding="iso-8859-1"?><p>{HELLO}</p>'.encode()}
         epub_fix._fix_encoding(files, [])
         self.assertEqual(files["p.html"].decode(), f'<?xml version="1.0" encoding="utf-8"?><p>{HELLO}</p>')
+
+    def test_a_book_may_not_unpack_without_end(self):
+        book = io.BytesIO()
+        with zipfile.ZipFile(book, "w", zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("a", b"x" * 600)
+            zf.writestr("b", b"x" * 400)
+        with mock.patch.object(epub_fix, "MAX_UNPACKED_BYTES", 1000):
+            self.assertEqual(len(epub_fix._read_all(book)[1]["b"]), 400)
+        with mock.patch.object(epub_fix, "MAX_UNPACKED_BYTES", 999), self.assertRaises(epub_fix.EpubFixError):
+            epub_fix._read_all(book)
 
     def test_comments_stay(self):
         self.assertEqual(images('<!-- <img src="gone.png"/> -->'), PAGE.format('<!-- <img src="gone.png"/> -->'))
