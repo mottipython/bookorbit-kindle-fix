@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import kindle_fix  # noqa: E402
+import epub_fix  # noqa: E402
 from epub_fix import fix_epub  # noqa: E402
 
 KEY = 'test-key'
@@ -48,6 +49,36 @@ with zipfile.ZipFile(dest, 'w') as zf:
     zf.writestr('META-INF/container.xml', {CONTAINER!r})
     zf.writestr('OEBPS/content.opf', {OPF.format(lang='English')!r})
 """
+
+
+class EpubFixTests(unittest.TestCase):
+    DECL = '<?xml version="1.0" encoding="{}"?>'
+
+    def test_images_with_escaped_links_are_kept(self):
+        page = b'<img src="my%20pic.jpg"/><img src="a&amp;b.jpg"/><img src="100%.jpg"/><img src="gone.jpg"/>'
+        files = {'t/a.xhtml': page, 't/my pic.jpg': b'', 't/a&b.jpg': b'', 't/100%.jpg': b''}
+        changes = []
+        epub_fix._fix_stray_images(files, changes)
+        self.assertEqual(changes, ['stray-img: removed 1 broken <img> in t/a.xhtml'])
+        self.assertEqual(files['t/a.xhtml'].count(b'<img'), 3)
+
+    def test_byte_order_mark_does_not_hide_the_declaration(self):
+        page = b'\xef\xbb\xbf' + self.DECL.format('utf-8').encode() + b'<p>x</p>'
+        files, changes = {'a.xhtml': page}, []
+        epub_fix._fix_encoding(files, changes)
+        self.assertEqual((files['a.xhtml'], changes), (page, []))
+
+    def test_other_encodings_survive_a_rewrite(self):
+        for enc in ('windows-1251', 'utf-16'):
+            page = self.DECL.format(enc) + '<p>Привет<img src="gone.jpg"/></p>'
+            files = {'a.xhtml': page.encode(enc)}
+            epub_fix._fix_stray_images(files, [])
+            self.assertEqual(files['a.xhtml'].decode(), self.DECL.format('utf-8') + '<p>Привет</p>', enc)
+
+    def test_utf16_without_a_declaration(self):
+        files = {'a.xhtml': '<p>Привет</p>'.encode('utf-16')}
+        epub_fix._fix_encoding(files, [])
+        self.assertEqual(files['a.xhtml'].decode(), self.DECL.format('utf-8') + '\n<p>Привет</p>')
 
 
 class FakeBookOrbit(BaseHTTPRequestHandler):
